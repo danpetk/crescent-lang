@@ -276,11 +276,11 @@ impl<'ctx> Parser<'ctx> {
                 Ok(expr)
             }
             TokenKind::Bang => {
-                let expr = self.parse_expr()?;
+                let expr = self.parse_term()?;
                 Ok(Expr::unary_op(UnOpKind::Not, expr, token))
             }
             TokenKind::Minus => {
-                let expr = self.parse_expr()?;
+                let expr = self.parse_term()?;
                 Ok(Expr::unary_op(UnOpKind::Neg, expr, token))
             }
             _ => Err(Diagnostic {

@@ -709,11 +709,22 @@ impl<'ctx> Codegen<'ctx> {
                     &mut self.out,
                 )?;
 
+                // idivq clobbers rax and rdx, so if the divisor lives in either
+                // we divide by a copy of it on the stack instead
+                let rhs_on_stack = matches!(rhsr, Register::Rax | Register::Rdx);
+                if rhs_on_stack {
+                    self.emit_instr(&format!("pushq {rhsr}"))?;
+                }
+
                 self.emit_movq_reg(lhsr, Register::Rax)?;
-                //self.emit_instr(&format!("movq {lhsr}, %rax"))?;
                 self.emit_instr("cqto")?;
-                self.emit_instr(&format!("idivq {rhsr}"))?;
-                //self.emit_instr(&format!("movq %rax, {lhsr}"))?;
+
+                if rhs_on_stack {
+                    self.emit_instr("idivq (%rsp)")?;
+                    self.emit_instr("addq $8, %rsp")?;
+                } else {
+                    self.emit_instr(&format!("idivq {rhsr}"))?;
+                }
 
                 if matches!(op, BinOpKind::Div) {
                     self.emit_movq_reg(Register::Rax, lhsr)?;

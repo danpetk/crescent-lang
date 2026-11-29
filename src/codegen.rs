@@ -179,6 +179,11 @@ impl RegAlloc {
         if let Some(spill_slot) = self.spilled.get_mut(&reg).unwrap().pop() {
             self.emit_instr(&format!("movq {spill_slot}(%rbp), {reg}"), out)?;
 
+            // The register holds its older value again, so put it back at the front
+            let pos = self.in_use.iter().position(|&r| r == reg).unwrap();
+            self.in_use.remove(pos);
+            self.in_use.push_front(reg);
+
             return Ok(());
         }
 
@@ -228,6 +233,10 @@ impl RegAlloc {
         }
 
         Ok(())
+    }
+
+    fn has_pending_restore(&self, reg: Register) -> bool {
+        !self.spilled[&reg].is_empty()
     }
 
     fn shuffle_victim(&mut self, reg: Register) {
@@ -506,9 +515,19 @@ impl<'ctx> Codegen<'ctx> {
 
         // TODO: Having to push and pop like this really sucks but i dont have enough
         // trust in my allocater to break the cycles with a temporary reliably
+        // A register already in its param slot still has to move if freeing it
+        // will restore an older spilled value over the argument
+        let needs_move: Vec<bool> = register_params
+            .iter()
+            .enumerate()
+            .map(|(index, reg)| {
+                // + 1 since we must offset for format string
+                *reg != self.index_to_param_reg(index + 1) || self.ra.has_pending_restore(*reg)
+            })
+            .collect();
+
         for (index, reg) in register_params.iter().enumerate().rev() {
-            // + 1 since we must offset for format string
-            if *reg != self.index_to_param_reg(index + 1) {
+            if needs_move[index] {
                 self.emit_instr(&format!("pushq {reg}"))?;
             }
             self.ra.free(*reg, &mut self.out)?;
@@ -516,7 +535,7 @@ impl<'ctx> Codegen<'ctx> {
 
         for i in 0..register_params.len() {
             let param_reg = self.index_to_param_reg(i + 1);
-            if register_params[i] != param_reg {
+            if needs_move[i] {
                 self.emit_instr(&format!("popq {param_reg}"))?;
             }
         }
@@ -618,8 +637,18 @@ impl<'ctx> Codegen<'ctx> {
 
         // TODO: Having to push and pop like this really sucks but i dont have enough
         // trust in my allocater to break the cycles with a temporary reliably
+        // A register already in its param slot still has to move if freeing it
+        // will restore an older spilled value over the argument
+        let needs_move: Vec<bool> = register_params
+            .iter()
+            .enumerate()
+            .map(|(index, reg)| {
+                *reg != self.index_to_param_reg(index) || self.ra.has_pending_restore(*reg)
+            })
+            .collect();
+
         for (index, reg) in register_params.iter().enumerate().rev() {
-            if *reg != self.index_to_param_reg(index) {
+            if needs_move[index] {
                 self.emit_instr(&format!("pushq {reg}"))?;
             }
             self.ra.free(*reg, &mut self.out)?;
@@ -627,7 +656,7 @@ impl<'ctx> Codegen<'ctx> {
 
         for i in 0..register_params.len() {
             let param_reg = self.index_to_param_reg(i);
-            if register_params[i] != param_reg {
+            if needs_move[i] {
                 self.emit_instr(&format!("popq {param_reg}"))?;
             }
         }

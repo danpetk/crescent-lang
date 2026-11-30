@@ -122,8 +122,11 @@ struct RegAlloc {
     free: Vec<Register>,
     in_use: VecDeque<Register>,
     spilled: HashMap<Register, Vec<i64>>,
-    next_slot: i64,
-    spill_activity: Vec<i64>,
+    saves: Vec<Vec<(Register, i64)>>,
+    // Spill and save slots live in a fixed area below the locals, used LIFO
+    base: i64,
+    depth: usize,
+    max_depth: usize,
 }
 
 impl RegAlloc {
@@ -132,9 +135,26 @@ impl RegAlloc {
             free: ALL_REGISTERS.to_vec(),
             in_use: VecDeque::new(),
             spilled: ALL_REGISTERS.iter().map(|&r| (r, vec![])).collect(),
-            spill_activity: vec![],
-            next_slot: -(stack_size as i64) - 8,
+            saves: vec![],
+            base: -(stack_size as i64),
+            depth: 0,
+            max_depth: 0,
         }
+    }
+
+    pub fn spill_area_size(&self) -> usize {
+        (self.max_depth * 8 + 15) & !15
+    }
+
+    fn push_slot(&mut self) -> i64 {
+        self.depth += 1;
+        self.max_depth = self.max_depth.max(self.depth);
+        self.base - 8 * self.depth as i64
+    }
+
+    fn pop_slot(&mut self, slot: i64) {
+        debug_assert_eq!(slot, self.base - 8 * self.depth as i64);
+        self.depth -= 1;
     }
 
     pub fn alloc_any(&mut self, out: &mut BufWriter<File>) -> Result<Register, Diagnostic> {
@@ -158,16 +178,7 @@ impl RegAlloc {
             return Ok(reg);
         }
 
-        let spill_slot = self.next_slot;
-        if spill_slot % 16 == -8 {
-            // Make more space for spillage, we dont reuse stack space :0
-            self.emit_instr(&format!("subq $16, %rsp"), out)?;
-            if let Some(slot) = self.spill_activity.last_mut() {
-                *slot += 16;
-            }
-        }
-        self.next_slot -= 8;
-
+        let spill_slot = self.push_slot();
         self.shuffle_victim(reg);
         self.spilled.get_mut(&reg).unwrap().push(spill_slot);
         self.emit_instr(&format!("movq {reg}, {spill_slot}(%rbp)"), out)?;
@@ -177,6 +188,7 @@ impl RegAlloc {
 
     pub fn free(&mut self, reg: Register, out: &mut BufWriter<File>) -> Result<(), Diagnostic> {
         if let Some(spill_slot) = self.spilled.get_mut(&reg).unwrap().pop() {
+            self.pop_slot(spill_slot);
             self.emit_instr(&format!("movq {spill_slot}(%rbp), {reg}"), out)?;
 
             // The register holds its older value again, so put it back at the front
@@ -201,35 +213,24 @@ impl RegAlloc {
         saved: &[Register],
         out: &mut BufWriter<File>,
     ) -> Result<(), Diagnostic> {
-        self.spill_activity.push(0);
-
-        for reg in saved {
-            let reg_free = self.free.contains(&reg);
-            if (dstr.is_none() || dstr.unwrap() != *reg) && !reg_free {
-                self.emit_instr(&format!("pushq {reg}"), out)?;
+        let mut frame = vec![];
+        for &reg in saved {
+            if dstr != Some(reg) && !self.free.contains(&reg) {
+                let slot = self.push_slot();
+                self.emit_instr(&format!("movq {reg}, {slot}(%rbp)"), out)?;
+                frame.push((reg, slot));
             }
         }
+        self.saves.push(frame);
 
         Ok(())
     }
 
-    pub fn load_registers(
-        &mut self,
-        dstr: Option<Register>,
-        saved: &[Register],
-        out: &mut BufWriter<File>,
-    ) -> Result<(), Diagnostic> {
-        // Any stack activity from spilling, we must readjust before we pop again
-        let spilled = self.spill_activity.pop().unwrap();
-        if spilled > 0 {
-            self.emit_instr(&format!("addq ${spilled}, %rsp"), out)?
-        }
-
-        for reg in saved.into_iter().rev() {
-            let reg_free = self.free.contains(&reg);
-            if (dstr.is_none() || dstr.unwrap() != *reg) && !reg_free {
-                self.emit_instr(&format!("popq {reg}"), out)?;
-            }
+    pub fn load_registers(&mut self, out: &mut BufWriter<File>) -> Result<(), Diagnostic> {
+        let frame = self.saves.pop().unwrap();
+        for (reg, slot) in frame.into_iter().rev() {
+            self.pop_slot(slot);
+            self.emit_instr(&format!("movq {slot}(%rbp), {reg}"), out)?;
         }
 
         Ok(())
@@ -364,7 +365,9 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_instr(&format!("push {reg}"))?;
         }
 
-        self.emit_instr(&format!("subq ${locals_size}, %rsp"))?;
+        // Spill area size is only known after the body, so the assembler fills it in
+        let frame_label = self.frame_label(func_id);
+        self.emit_instr(&format!("subq ${frame_label}, %rsp"))?;
         self.emit_blank()?;
 
         if !func_info.params.is_empty() {
@@ -389,6 +392,9 @@ impl<'ctx> Codegen<'ctx> {
         }
         self.emit_instr("leave")?;
         self.emit_instr("ret")?;
+
+        let frame_size = locals_size + self.ra.spill_area_size();
+        self.emit(&format!(".set {frame_label}, {frame_size}"))?;
 
         Ok(())
     }
@@ -549,7 +555,7 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_instr(&format!("addq ${total_param_offset}, %rsp"))?;
         }
 
-        self.ra.load_registers(None, &CALLER_SAVED, &mut self.out)?;
+        self.ra.load_registers(&mut self.out)?;
         Ok(())
     }
 
@@ -669,8 +675,7 @@ impl<'ctx> Codegen<'ctx> {
             self.emit_instr(&format!("addq ${total_param_offset}, %rsp"))?;
         }
 
-        self.ra
-            .load_registers(Some(r), &CALLER_SAVED, &mut self.out)?;
+        self.ra.load_registers(&mut self.out)?;
 
         self.emit_instr(&format!("# Done calling function {}", self.mangle(id)))?;
         self.emit_blank()?;
@@ -761,11 +766,7 @@ impl<'ctx> Codegen<'ctx> {
                     self.emit_movq_reg(Register::Rdx, lhsr)?;
                 }
 
-                self.ra.load_registers(
-                    Some(lhsr),
-                    &vec![Register::Rax, Register::Rdx],
-                    &mut self.out,
-                )?;
+                self.ra.load_registers(&mut self.out)?;
             }
             BinOpKind::Equals => self.emit_instr(&format!("sete {lhsr_8bit}"))?,
             BinOpKind::NotEquals => self.emit_instr(&format!("setne {lhsr_8bit}"))?,
@@ -798,6 +799,10 @@ impl<'ctx> Codegen<'ctx> {
 
     fn epilogue_label(&self, id: SymbolID) -> String {
         format!(".L{}_epilogue", self.mangle(id))
+    }
+
+    fn frame_label(&self, id: SymbolID) -> String {
+        format!(".L{}_frame", self.mangle(id))
     }
 
     fn fmt_label(&self, id: StringID) -> String {
